@@ -28,3 +28,5 @@ app:
       private-key-pem: ${JWT_PRIVATE_KEY_PEM:}
       public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
       tx-hmac-secret: ${TX_HMAC_SECRET:}
+  telemetry:
+    ingest-key: ${TELEMETRY_INGEST_KEY:}
