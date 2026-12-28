@@ -18,6 +18,16 @@ public interface EstatePublicApi {
 
     int refreshStaleConnectivityStates(Instant now);
 
+    PagedResponse<TerminalSummaryDto> listTerminals(
+            AuthenticatedActor actor,
+            String connectivityState,
+            String geoComplianceState,
+            String ptsaHealth,
+            String ptspCode,
+            boolean includeHistorical,
+            int page,
+            int size);
+
     record TerminalAssignmentView(
             UUID assignmentId,
             UUID terminalId,

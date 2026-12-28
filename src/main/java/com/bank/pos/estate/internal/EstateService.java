@@ -85,6 +85,7 @@ public class EstateService implements EstatePublicApi {
                 rs.getLong("both_down_cnt")), branchFilter, branchFilter, regionFilter, regionFilter);
     }
 
+    @Override
     @Transactional(readOnly = true)
     public PagedResponse<TerminalSummaryDto> listTerminals(
             AuthenticatedActor actor,

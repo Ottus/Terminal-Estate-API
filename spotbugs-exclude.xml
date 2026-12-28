@@ -17,6 +17,7 @@
             <Class name="~com\.bank\.pos\..*Config.*"/>
             <Class name="~com\.bank\.pos\..*Controller.*"/>
             <Class name="~com\.bank\.pos\..*Service.*"/>
+            <Class name="~com\.bank\.pos\..*Adapter.*"/>
             <Class name="~com\.bank\.pos\..*Job.*"/>
             <Class name="~com\.bank\.pos\..*Listener.*"/>
             <Class name="~com\.bank\.pos\..*Properties.*"/>
