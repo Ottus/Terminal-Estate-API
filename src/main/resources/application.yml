@@ -1,0 +1,62 @@
+spring:
+  application:
+    name: pos-estate-monitor
+
+  threads:
+    virtual:
+      enabled: true
+
+  web:
+    error:
+      include-stacktrace: never
+      include-message: never
+      include-binding-errors: never
+      include-exception: false
+
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+
+  datasource:
+    hikari:
+      pool-name: pos-live-pool
+      maximum-pool-size: 16
+      minimum-idle: 4
+      connection-timeout: 5000
+      connection-init-sql: "SET statement_timeout = '5s'; SET lock_timeout = '3s'; SET idle_in_transaction_session_timeout = '10s';"
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+
+  flyway:
+    enabled: true
+    validate-on-migrate: true
+    clean-disabled: true
+    placeholders:
+      app_runtime_password: ${APP_RUNTIME_PASSWORD:dev_pos_runtime_secret_change_me}
+
+  modulith:
+    events:
+      jdbc:
+        schema-initialization:
+          enabled: false
+        use-legacy-structure: false
+
+server:
+  port: 8080
+
+management:
+  server:
+    port: 8081
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+
+app:
+  batch-pool:
+    maximum-pool-size: 4
+    minimum-idle: 1
+    connection-timeout-ms: 5000

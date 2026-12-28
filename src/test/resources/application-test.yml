@@ -1,0 +1,25 @@
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+
+  flyway:
+    enabled: true
+    validate-on-migrate: true
+    placeholders:
+      app_runtime_password: test_pos_runtime_secret_123
+
+management:
+  server:
+    port: 0
+
+app:
+  batch-pool:
+    maximum-pool-size: 4
+    minimum-idle: 1
+    connection-timeout-ms: 5000
+  security:
+    jwt:
+      key-id: test-pos-rsa-k1
+      tx-hmac-secret: test-only-pos-tx-hmac-secret-2026

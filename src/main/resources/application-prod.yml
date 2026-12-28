@@ -1,0 +1,30 @@
+spring:
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_RUNTIME_USER:app_runtime_role}
+    password: ${DB_RUNTIME_PASSWORD}
+
+  jpa:
+    show-sql: false
+
+  flyway:
+    enabled: false
+
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+management:
+  endpoint:
+    health:
+      show-details: never
+
+app:
+  security:
+    jwt:
+      key-id: ${JWT_KEY_ID:}
+      private-key-pem: ${JWT_PRIVATE_KEY_PEM:}
+      public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
+      tx-hmac-secret: ${TX_HMAC_SECRET:}
