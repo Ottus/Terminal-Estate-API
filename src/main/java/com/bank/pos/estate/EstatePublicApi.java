@@ -4,13 +4,23 @@ import com.bank.pos.auth.AuthenticatedActor;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
 public interface EstatePublicApi {
 
     Optional<TerminalAssignmentView> resolveAssignmentAt(String serialNumber, Instant eventTime);
+
+    /**
+     * Bulk-loads all assignment windows overlapping [minEventTime, maxEventTime] for the given serial numbers
+     * in a single PostgreSQL query (including closed/swapped assignments) so callers avoid N+1 lookups.
+     * Callers must match individual event times using half-open [validFrom, validTo) semantics.
+     */
+    Map<String, List<TerminalAssignmentView>> findAssignmentsForSerialsInWindow(
+            Collection<String> serialNumbers, Instant minEventTime, Instant maxEventTime);
 
     TelemetryApplyResult applyTelemetryReading(TelemetryReadingCommand command);
 

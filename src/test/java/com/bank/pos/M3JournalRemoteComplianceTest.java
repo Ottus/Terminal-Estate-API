@@ -7,11 +7,16 @@ import com.bank.pos.journal.internal.JournalService;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.orm.jpa.JpaTransactionManager;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -48,6 +53,17 @@ class M3JournalRemoteComplianceTest extends IntegrationTestSupport {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    @Qualifier("batchJdbcTemplate")
+    private JdbcTemplate batchJdbcTemplate;
+
+    @Autowired
+    private PlatformTransactionManager primaryTransactionManager;
+
+    @Autowired
+    @Qualifier("batchTransactionManager")
+    private PlatformTransactionManager batchTransactionManager;
 
     @Test
     void seededDiscrepancy75kVs72kIsVisibleAndBranchScoped() throws Exception {
@@ -289,6 +305,110 @@ class M3JournalRemoteComplianceTest extends IntegrationTestSupport {
                 "SELECT COUNT(*) FROM remote.remote_command_audit WHERE outcome = 'PENDING_OEM_SDK'",
                 Integer.class);
         assertThat(remoteAudits).isGreaterThanOrEqualTo(1);
+    }
+
+    @Test
+    void dualTransactionManagersIsolateBatchRollbacksAndBulkLookupHonorsHalfOpenSwapWindows() throws Exception {
+        // 1. Verify @Primary keeps JpaTransactionManager (for auth JPA) while batch pool has its own DataSourceTransactionManager
+        assertThat(primaryTransactionManager).isInstanceOf(JpaTransactionManager.class);
+        assertThat(batchTransactionManager).isInstanceOf(DataSourceTransactionManager.class);
+        assertThat(batchTransactionManager).isNotSameAs(primaryTransactionManager);
+
+        // 2. Verify batchJdbcTemplate participates in batchTransactionManager and rolls back atomically on failure
+        String rollbackSourceId = "ROLLBACK-" + UUID.randomUUID().toString().substring(0, 8);
+        TransactionTemplate batchTx = new TransactionTemplate(batchTransactionManager);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> batchTx.executeWithoutResult(status -> {
+            batchJdbcTemplate.update("""
+                    INSERT INTO journal.journals_hot (
+                        id, terminal_assignment_id, serial_number, tid, branch_code, region_code,
+                        journal_date, source_entry_id, event_time, received_at, tx_type, amount,
+                        currency, status, rrn, tx_hmac_token, masked_card, redacted_summary, late_arrival
+                    ) VALUES (?, ?, 'SN-PAX-0001', '20330001', 'LAG-IKEJA-01', 'SW',
+                              '2026-12-23', ?, '2026-12-23 10:00:00+00', now(), 'PURCHASE', 100.00,
+                              'NGN', 'APPROVED', 'RRNRB1', repeat('d', 64), '****4444', 'Rollback test', FALSE)
+                    """, UUID.randomUUID(), UUID.fromString(POS1_ASSIGNMENT), rollbackSourceId);
+            throw new IllegalStateException("Simulated downstream failure inside batch tx");
+        })).isInstanceOf(IllegalStateException.class);
+
+        Integer leakedRows = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM journal.journals_hot WHERE source_entry_id = ?",
+                Integer.class, rollbackSourceId);
+        assertThat(leakedRows).isEqualTo(0);
+
+        // 3. Verify bulk lookup resolves closed SN-PAX-0003-OLD (< swapTime) AND SN-PAX-0003-NEW (== swapTime) in one batch
+        String adminToken = registerAndLogin("swap-bulk-" + UUID.randomUUID() + "@bank.ng", "LAG-IKEJA-01", "SW", "ADMIN");
+        String oldId = "SWAP-OLD-" + UUID.randomUUID().toString().substring(0, 6);
+        String newId = "SWAP-NEW-" + UUID.randomUUID().toString().substring(0, 6);
+        String mixedBatch = """
+                {
+                  "entries": [
+                    {
+                      "serialNumber": "SN-PAX-0003-OLD",
+                      "sourceEntryId": "%s",
+                      "eventTime": "2026-12-19T12:00:00Z",
+                      "txType": "PURCHASE",
+                      "amount": 1000.00,
+                      "currency": "NGN",
+                      "status": "APPROVED",
+                      "rrn": "SWAP0001",
+                      "cardReference": null,
+                      "summary": "Pre-swap late journal"
+                    },
+                    {
+                      "serialNumber": "SN-PAX-0003-NEW",
+                      "sourceEntryId": "%s",
+                      "eventTime": "2026-12-20T00:00:00Z",
+                      "txType": "PURCHASE",
+                      "amount": 2000.00,
+                      "currency": "NGN",
+                      "status": "APPROVED",
+                      "rrn": "SWAP0002",
+                      "cardReference": null,
+                      "summary": "Exact swapTime boundary"
+                    }
+                  ]
+                }
+                """.formatted(oldId, newId);
+        mockMvc.perform(post("/api/v1/journals/batch")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(mixedBatch))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.hotInserted").value(2));
+
+        String oldAssigned = jdbcTemplate.queryForObject(
+                "SELECT terminal_assignment_id::text FROM journal.journals_hot WHERE source_entry_id = ?",
+                String.class, oldId);
+        String newAssigned = jdbcTemplate.queryForObject(
+                "SELECT terminal_assignment_id::text FROM journal.journals_hot WHERE source_entry_id = ?",
+                String.class, newId);
+        assertThat(oldAssigned).isEqualTo("33333333-3333-4333-8333-333333333003");
+        assertThat(newAssigned).isEqualTo(POS3_NEW_ASSIGNMENT);
+
+        // 4. Verify half-open [validFrom, validTo): SN-PAX-0003-OLD at exact swapTime (2026-12-20T00:00:00Z) is rejected (403)
+        String boundaryReject = """
+                {
+                  "entries": [
+                    {
+                      "serialNumber": "SN-PAX-0003-OLD",
+                      "sourceEntryId": "SWAP-EXACT-OLD",
+                      "eventTime": "2026-12-20T00:00:00Z",
+                      "txType": "PURCHASE",
+                      "amount": 500.00,
+                      "currency": "NGN",
+                      "status": "APPROVED",
+                      "rrn": "SWAP0003",
+                      "cardReference": null,
+                      "summary": "Must fail half-open end"
+                    }
+                  ]
+                }
+                """;
+        mockMvc.perform(post("/api/v1/journals/batch")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(boundaryReject))
+                .andExpect(status().isForbidden());
     }
 
     private boolean archiveCall(

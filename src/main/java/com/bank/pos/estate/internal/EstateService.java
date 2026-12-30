@@ -16,6 +16,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.sql.Array;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -23,8 +25,14 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
@@ -315,6 +323,62 @@ public class EstateService implements EstatePublicApi {
                    AND (a.valid_to IS NULL OR ? < a.valid_to)
                 """, this::mapAssignmentView, serialNumber.trim(), Timestamp.from(eventTime), Timestamp.from(eventTime));
         return rows.stream().findFirst();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Map<String, List<TerminalAssignmentView>> findAssignmentsForSerialsInWindow(
+            Collection<String> serialNumbers, Instant minEventTime, Instant maxEventTime) {
+        if (serialNumbers == null || serialNumbers.isEmpty() || minEventTime == null || maxEventTime == null) {
+            return Map.of();
+        }
+        Set<String> distinct = new LinkedHashSet<>();
+        for (String serial : serialNumbers) {
+            if (serial != null && !serial.isBlank()) {
+                distinct.add(serial.trim());
+            }
+        }
+        if (distinct.isEmpty()) {
+            return Map.of();
+        }
+        String[] serialArray = distinct.toArray(String[]::new);
+        Timestamp maxTs = Timestamp.from(maxEventTime);
+        Timestamp minTs = Timestamp.from(minEventTime);
+
+        return jdbcTemplate.execute((java.sql.Connection conn) -> {
+            Array pgArray = conn.createArrayOf("text", serialArray);
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    SELECT a.id AS assignment_id, t.id AS terminal_id, t.serial_number, t.oem, t.model, t.ptsp_code,
+                           a.tid, m.id AS merchant_id, m.merchant_code, m.merchant_name, m.branch_code, m.region_code,
+                           m.registered_lat, m.registered_lon, a.valid_from, a.valid_to
+                      FROM estate.terminal_assignments a
+                      JOIN estate.terminals t ON t.id = a.terminal_id
+                      JOIN estate.merchants m ON m.id = a.merchant_id
+                     WHERE t.serial_number = ANY(?)
+                       AND a.valid_from <= ?
+                       AND (a.valid_to IS NULL OR a.valid_to > ?)
+                     ORDER BY t.serial_number ASC, a.valid_from ASC
+                    """)) {
+                ps.setArray(1, pgArray);
+                ps.setTimestamp(2, maxTs);
+                ps.setTimestamp(3, minTs);
+                Map<String, List<TerminalAssignmentView>> grouped = new LinkedHashMap<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    int rowNum = 0;
+                    while (rs.next()) {
+                        TerminalAssignmentView view = mapAssignmentView(rs, rowNum++);
+                        grouped.computeIfAbsent(view.serialNumber(), ignored -> new ArrayList<>()).add(view);
+                    }
+                }
+                Map<String, List<TerminalAssignmentView>> immutable = new LinkedHashMap<>(grouped.size());
+                for (Map.Entry<String, List<TerminalAssignmentView>> entry : grouped.entrySet()) {
+                    immutable.put(entry.getKey(), List.copyOf(entry.getValue()));
+                }
+                return Map.copyOf(immutable);
+            } finally {
+                pgArray.free();
+            }
+        });
     }
 
     @Override

@@ -1,6 +1,7 @@
 package com.bank.pos.shared;
 
 import com.zaxxer.hikari.HikariDataSource;
+import jakarta.persistence.EntityManagerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -10,13 +11,17 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.orm.jpa.JpaTransactionManager;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import javax.sql.DataSource;
 
 /**
  * Dual HikariCP bulkhead configuration (DESIGN.md Section 3.3):
- * - Primary live pool (max 16) serves auth, UI, telemetry, and alerts.
- * - Isolated batch pool (max 4) isolates overnight journal dumps so they cannot starve live traffic.
+ * - Primary live pool (max 16) serves auth (JPA), UI, telemetry, and alerts via @Primary JpaTransactionManager.
+ * - Isolated batch pool (max 4) isolates overnight journal dumps via batchTransactionManager
+ *   so batch transactions are atomic on pos-batch-pool and cannot starve pos-live-pool.
  */
 @Configuration
 public class DualDataSourceConfig {
@@ -64,6 +69,18 @@ public class DualDataSourceConfig {
     @Bean(name = "batchJdbcTemplate")
     public JdbcTemplate batchJdbcTemplate(@Qualifier("batchDataSource") DataSource batchDataSource) {
         return new JdbcTemplate(batchDataSource);
+    }
+
+    @Bean
+    @Primary
+    public PlatformTransactionManager transactionManager(EntityManagerFactory entityManagerFactory) {
+        return new JpaTransactionManager(entityManagerFactory);
+    }
+
+    @Bean(name = "batchTransactionManager")
+    public PlatformTransactionManager batchTransactionManager(
+            @Qualifier("batchDataSource") DataSource batchDataSource) {
+        return new DataSourceTransactionManager(batchDataSource);
     }
 
     private static HikariDataSource buildHikari(DataSourceProperties properties, JdbcConnectionDetails details) {

@@ -14,14 +14,19 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.sql.Array;
+import java.sql.Connection;
 import java.sql.Date;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -34,7 +39,9 @@ import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,6 +63,7 @@ public class JournalService implements JournalPublicApi {
 
     private final JdbcTemplate jdbcTemplate;
     private final JdbcTemplate batchJdbcTemplate;
+    private final TransactionTemplate batchTxTemplate;
     private final EstatePublicApi estatePublicApi;
     private final AuthPublicApi authPublicApi;
     private final AuditPublicApi auditPublicApi;
@@ -64,12 +72,14 @@ public class JournalService implements JournalPublicApi {
     public JournalService(
             JdbcTemplate jdbcTemplate,
             @Qualifier("batchJdbcTemplate") JdbcTemplate batchJdbcTemplate,
+            @Qualifier("batchTransactionManager") PlatformTransactionManager batchTransactionManager,
             EstatePublicApi estatePublicApi,
             AuthPublicApi authPublicApi,
             AuditPublicApi auditPublicApi,
             @Value("${app.security.jwt.tx-hmac-secret:dev-only-pos-tx-hmac-secret-change-in-prod-2026}") String txHmacSecret) {
         this.jdbcTemplate = jdbcTemplate;
         this.batchJdbcTemplate = batchJdbcTemplate;
+        this.batchTxTemplate = new TransactionTemplate(batchTransactionManager);
         this.estatePublicApi = estatePublicApi;
         this.authPublicApi = authPublicApi;
         this.auditPublicApi = auditPublicApi;
@@ -77,18 +87,20 @@ public class JournalService implements JournalPublicApi {
     }
 
     /**
-     * Pre-redacts every journal entry BEFORE touching PostgreSQL or emitting logs.
-     * Uses the isolated pos-batch-pool (max 4) so overnight dumps cannot starve live traffic.
+     * Three-phase batch ingest keeping pos-live-pool and pos-batch-pool strictly isolated:
+     * 1. Read/validate (no open tx): 1 bulk assignment lookup + half-open [validFrom, validTo) match + pre-persistence PII redaction.
+     * 2. Atomic write (batchTransactionManager on pos-batch-pool only): locks day rows, inserts hot/archive chunks, updates expected_terminal_days.
+     * 3. Post-commit audit: publishes LATE_ARCHIVE_ADDENDUM audit events on pos-live-pool without holding a batch connection.
      */
-    @Transactional
     public BatchIngestResponse ingestBatch(AuthenticatedActor actor, BatchJournalRequest request) {
         if (request.entries().isEmpty() || request.entries().size() > 5_000) {
             throw new BadRequestException("Batch size must be between 1 and 5000");
         }
-        Instant receivedAt = Instant.now();
-        List<PreparedEntry> hotEntries = new ArrayList<>();
-        List<PreparedEntry> lateArchiveEntries = new ArrayList<>();
 
+        // Phase 1: Validate inputs, bulk-resolve assignments in one query, and redact PII off-transaction.
+        Set<String> serials = new LinkedHashSet<>();
+        Instant minEventTime = null;
+        Instant maxEventTime = null;
         for (JournalEntryInput raw : request.entries()) {
             String status = asciiUpper(raw.status().trim());
             if (!VALID_STATUSES.contains(status)) {
@@ -97,13 +109,31 @@ public class JournalService implements JournalPublicApi {
             if (raw.amount().signum() < 0) {
                 throw new BadRequestException("Journal amount must not be negative");
             }
+            serials.add(raw.serialNumber().trim());
+            if (minEventTime == null || raw.eventTime().isBefore(minEventTime)) {
+                minEventTime = raw.eventTime();
+            }
+            if (maxEventTime == null || raw.eventTime().isAfter(maxEventTime)) {
+                maxEventTime = raw.eventTime();
+            }
+        }
+
+        Map<String, List<TerminalAssignmentView>> assignmentsBySerial =
+                estatePublicApi.findAssignmentsForSerialsInWindow(serials, minEventTime, maxEventTime);
+
+        Instant receivedAt = Instant.now();
+        List<PreparedEntry> preparedEntries = new ArrayList<>(request.entries().size());
+        for (JournalEntryInput raw : request.entries()) {
+            String serial = raw.serialNumber().trim();
+            TerminalAssignmentView assignment = matchAssignmentAt(
+                    assignmentsBySerial.getOrDefault(serial, List.of()), raw.eventTime());
+            if (assignment == null) {
+                throw new ResourceForbiddenException("Unknown or inactive terminal assignment");
+            }
+
+            String status = asciiUpper(raw.status().trim());
             BigDecimal normalizedAmt = raw.amount().setScale(2, RoundingMode.HALF_EVEN);
             String currency = asciiUpper(raw.currency().trim());
-
-            TerminalAssignmentView assignment = estatePublicApi
-                    .resolveAssignmentAt(raw.serialNumber(), raw.eventTime())
-                    .orElseThrow(() -> new ResourceForbiddenException("Unknown or inactive terminal assignment"));
-
             LocalDate journalDate = raw.eventTime().atZone(ZoneOffset.UTC).toLocalDate();
             boolean late = receivedAt.isAfter(raw.eventTime().plus(LATE_THRESHOLD));
 
@@ -112,7 +142,7 @@ public class JournalService implements JournalPublicApi {
             String maskedCard = PiiRedactor.maskCardLast4(raw.cardReference());
             String hmacToken = PiiRedactor.computeTxHmacToken(txHmacSecret, raw.cardReference());
 
-            PreparedEntry prepared = new PreparedEntry(
+            preparedEntries.add(new PreparedEntry(
                     UUID.randomUUID(),
                     assignment.assignmentId(),
                     assignment.serialNumber(),
@@ -132,26 +162,58 @@ public class JournalService implements JournalPublicApi {
                     hmacToken,
                     maskedCard,
                     redactedSummary,
-                    late);
+                    late));
+        }
 
-            String dayStatus = lookupExpectedDayStatus(assignment.assignmentId(), journalDate);
-            if ("ARCHIVED".equals(dayStatus)) {
-                lateArchiveEntries.add(prepared);
+        // Phase 2: Single atomic transaction bound exclusively to pos-batch-pool.
+        String actorRef = actor.userId().toString();
+        BatchWriteOutcome outcome = batchTxTemplate.execute(txStatus ->
+                writeBatchAtomically(actorRef, request.declaredCount(), preparedEntries));
+        if (outcome == null) {
+            throw new IllegalStateException("Batch write transaction returned no outcome");
+        }
+
+        // Phase 3: Emit addendum audit notifications after pos-batch-pool commit (never mix pools mid-tx).
+        for (PendingAuditEvent auditEvent : outcome.pendingAudits()) {
+            auditPublicApi.appendAuditEvent(
+                    "JOURNAL", actorRef, auditEvent.action(), auditEvent.payloadJson());
+        }
+
+        return outcome.response();
+    }
+
+    private BatchWriteOutcome writeBatchAtomically(
+            String actorRef, Integer declaredCount, List<PreparedEntry> preparedEntries) {
+        Set<DayKey> touchedDays = preparedEntries.stream()
+                .map(e -> new DayKey(e.assignmentId(), e.journalDate()))
+                .collect(Collectors.toSet());
+        Map<DayKey, String> lockedDayStatuses = lockExpectedDayStatuses(batchJdbcTemplate, touchedDays);
+
+        List<PreparedEntry> hotEntries = new ArrayList<>();
+        List<PreparedEntry> lateArchiveEntries = new ArrayList<>();
+        for (PreparedEntry entry : preparedEntries) {
+            DayKey key = new DayKey(entry.assignmentId(), entry.journalDate());
+            if ("ARCHIVED".equals(lockedDayStatuses.get(key))) {
+                lateArchiveEntries.add(entry);
             } else {
-                hotEntries.add(prepared);
+                hotEntries.add(entry);
             }
         }
 
         int hotInserted = insertHotEntriesChunked(hotEntries);
-        int addendumManifests = appendLateArchiveAddenda(actor.userId().toString(), lateArchiveEntries);
+        List<PendingAuditEvent> pendingAudits =
+                appendLateArchiveAddenda(batchJdbcTemplate, actorRef, lateArchiveEntries);
 
-        // Update expected_terminal_days counters for touched hot days
+        // Update expected_terminal_days counters atomically on pos-batch-pool in deterministic lock order.
         Map<DayKey, List<PreparedEntry>> groupedHot = hotEntries.stream()
                 .collect(Collectors.groupingBy(e -> new DayKey(e.assignmentId(), e.journalDate())));
-        for (Map.Entry<DayKey, List<PreparedEntry>> group : groupedHot.entrySet()) {
-            PreparedEntry sample = group.getValue().getFirst();
+        List<DayKey> sortedHotDays = new ArrayList<>(groupedHot.keySet());
+        sortedHotDays.sort(Comparator.comparing(DayKey::assignmentId).thenComparing(DayKey::journalDate));
+
+        for (DayKey dayKey : sortedHotDays) {
+            PreparedEntry sample = groupedHot.get(dayKey).getFirst();
             Instant cutoff = sample.journalDate().plusDays(1).atStartOfDay().plusHours(6).toInstant(ZoneOffset.UTC);
-            jdbcTemplate.update("""
+            batchJdbcTemplate.update("""
                     INSERT INTO journal.expected_terminal_days
                         (id, terminal_assignment_id, journal_date, ptsp_code, branch_code, region_code,
                          status, declared_count, ingested_count, cutoff_at, updated_at)
@@ -160,17 +222,17 @@ public class JournalService implements JournalPublicApi {
                     """,
                     UUID.randomUUID(), sample.assignmentId(), Date.valueOf(sample.journalDate()),
                     sample.ptspCode(), sample.branchCode(), sample.regionCode(),
-                    request.declaredCount(), Timestamp.from(cutoff));
+                    declaredCount, Timestamp.from(cutoff));
 
-            Integer actualCount = jdbcTemplate.queryForObject("""
+            Integer actualCount = batchJdbcTemplate.queryForObject("""
                     SELECT COUNT(*) FROM journal.journals_hot
                      WHERE terminal_assignment_id = ? AND journal_date = ?
                     """, Integer.class, sample.assignmentId(), Date.valueOf(sample.journalDate()));
             int countVal = actualCount != null ? actualCount : 0;
-            String nextStatus = (request.declaredCount() != null && countVal < request.declaredCount())
+            String nextStatus = (declaredCount != null && countVal < declaredCount)
                     ? "PARTIAL"
                     : "COMPLETE";
-            jdbcTemplate.update("""
+            batchJdbcTemplate.update("""
                     UPDATE journal.expected_terminal_days
                        SET ingested_count = ?,
                            declared_count = COALESCE(?, declared_count),
@@ -178,15 +240,16 @@ public class JournalService implements JournalPublicApi {
                            updated_at = now()
                      WHERE terminal_assignment_id = ? AND journal_date = ?
                     """,
-                    countVal, request.declaredCount(), nextStatus,
+                    countVal, declaredCount, nextStatus,
                     sample.assignmentId(), Date.valueOf(sample.journalDate()));
         }
 
-        return new BatchIngestResponse(
-                request.entries().size(),
+        BatchIngestResponse response = new BatchIngestResponse(
+                preparedEntries.size(),
                 hotInserted,
                 hotEntries.size() - hotInserted,
-                addendumManifests);
+                pendingAudits.size());
+        return new BatchWriteOutcome(response, pendingAudits);
     }
 
     @Transactional(readOnly = true)
@@ -292,7 +355,7 @@ public class JournalService implements JournalPublicApi {
             return new ArchiveDayResult(assignmentId, journalDate, false, 0, null, 0);
         }
 
-        ManifestHeader prev = fetchLatestManifest(assignmentId, journalDate);
+        ManifestHeader prev = fetchLatestManifest(jdbcTemplate, assignmentId, journalDate);
         int nextVersion = prev == null ? 1 : prev.manifestVersion() + 1;
         String prevDigest = prev == null ? null : prev.sha256Digest();
         String digest = computeCanonicalDigest(prevDigest, hotRows);
@@ -309,7 +372,7 @@ public class JournalService implements JournalPublicApi {
                 manifestId, assignmentId, Date.valueOf(journalDate), nextVersion, prevDigest,
                 hotRows.size(), approvedTotal, unsuccessfulTotal, digest, actor.userId().toString());
 
-        int archivedInserted = insertArchiveRows(manifestId, hotRows);
+        int archivedInserted = insertArchiveRows(jdbcTemplate, manifestId, hotRows);
         if (archivedInserted != hotRows.size()) {
             throw new IllegalStateException("Archive count mismatch: refusing to delete hot journal rows");
         }
@@ -494,32 +557,29 @@ public class JournalService implements JournalPublicApi {
         return totalInserted;
     }
 
-    private int appendLateArchiveAddenda(String actorRef, List<PreparedEntry> lateEntries) {
+    private List<PendingAuditEvent> appendLateArchiveAddenda(
+            JdbcTemplate targetJdbc, String actorRef, List<PreparedEntry> lateEntries) {
         if (lateEntries.isEmpty()) {
-            return 0;
+            return List.of();
         }
         Map<DayKey, List<PreparedEntry>> grouped = lateEntries.stream()
                 .collect(Collectors.groupingBy(e -> new DayKey(e.assignmentId(), e.journalDate())));
-        int manifestsCreated = 0;
-        for (Map.Entry<DayKey, List<PreparedEntry>> entry : grouped.entrySet()) {
-            DayKey key = entry.getKey();
-            List<PreparedEntry> rows = new ArrayList<>(entry.getValue());
+        List<DayKey> sortedKeys = new ArrayList<>(grouped.keySet());
+        sortedKeys.sort(Comparator.comparing(DayKey::assignmentId).thenComparing(DayKey::journalDate));
+
+        List<PendingAuditEvent> pendingAudits = new ArrayList<>(sortedKeys.size());
+        for (DayKey key : sortedKeys) {
+            List<PreparedEntry> rows = new ArrayList<>(grouped.get(key));
             rows.sort(Comparator.comparing(PreparedEntry::eventTime).thenComparing(PreparedEntry::sourceEntryId));
 
-            // Lock expected_terminal_days row to serialize concurrent addendum version bumps.
-            jdbcTemplate.queryForObject("""
-                    SELECT status FROM journal.expected_terminal_days
-                     WHERE terminal_assignment_id = ? AND journal_date = ?
-                       FOR UPDATE
-                    """, String.class, key.assignmentId(), Date.valueOf(key.journalDate()));
-
-            ManifestHeader prev = fetchLatestManifest(key.assignmentId(), key.journalDate());
+            // Row lock already held by lockExpectedDayStatuses; fetch latest manifest version atomically on batch pool.
+            ManifestHeader prev = fetchLatestManifest(targetJdbc, key.assignmentId(), key.journalDate());
             int nextVersion = prev == null ? 1 : prev.manifestVersion() + 1;
             String prevDigest = prev == null ? null : prev.sha256Digest();
             String digest = computeCanonicalDigest(prevDigest, rows);
             UUID manifestId = UUID.randomUUID();
 
-            jdbcTemplate.update("""
+            targetJdbc.update("""
                     INSERT INTO journal.archive_manifests (
                         id, terminal_assignment_id, journal_date, manifest_version, prev_digest,
                         entry_count, approved_total, unsuccessful_total, sha256_digest, archived_by
@@ -528,21 +588,18 @@ public class JournalService implements JournalPublicApi {
                     manifestId, key.assignmentId(), Date.valueOf(key.journalDate()), nextVersion, prevDigest,
                     rows.size(), sumByStatus(rows, true), sumByStatus(rows, false), digest, actorRef);
 
-            insertArchiveRows(manifestId, rows);
-            auditPublicApi.appendAuditEvent(
-                    "JOURNAL",
-                    actorRef,
+            insertArchiveRows(targetJdbc, manifestId, rows);
+            pendingAudits.add(new PendingAuditEvent(
                     "LATE_ARCHIVE_ADDENDUM",
                     "{\"assignmentId\":\"" + key.assignmentId() + "\",\"date\":\"" + key.journalDate()
-                            + "\",\"manifestVersion\":" + nextVersion + ",\"count\":" + rows.size() + "}");
-            manifestsCreated++;
+                            + "\",\"manifestVersion\":" + nextVersion + ",\"count\":" + rows.size() + "}"));
         }
-        return manifestsCreated;
+        return pendingAudits;
     }
 
-    private int insertArchiveRows(UUID manifestId, List<PreparedEntry> rows) {
+    private int insertArchiveRows(JdbcTemplate targetJdbc, UUID manifestId, List<PreparedEntry> rows) {
         int total = 0;
-        int[][] results = jdbcTemplate.batchUpdate("""
+        int[][] results = targetJdbc.batchUpdate("""
                 INSERT INTO journal.journals_archive (
                     id, manifest_id, terminal_assignment_id, serial_number, tid, branch_code, region_code,
                     journal_date, source_entry_id, event_time, received_at, tx_type, amount,
@@ -581,6 +638,70 @@ public class JournalService implements JournalPublicApi {
         return total;
     }
 
+    private Map<DayKey, String> lockExpectedDayStatuses(JdbcTemplate targetJdbc, Set<DayKey> touchedDays) {
+        if (touchedDays.isEmpty()) {
+            return Map.of();
+        }
+        Set<UUID> assignmentIds = new LinkedHashSet<>();
+        LocalDate minDate = null;
+        LocalDate maxDate = null;
+        for (DayKey key : touchedDays) {
+            assignmentIds.add(key.assignmentId());
+            if (minDate == null || key.journalDate().isBefore(minDate)) {
+                minDate = key.journalDate();
+            }
+            if (maxDate == null || key.journalDate().isAfter(maxDate)) {
+                maxDate = key.journalDate();
+            }
+        }
+        UUID[] idArray = assignmentIds.toArray(UUID[]::new);
+        Date minSql = Date.valueOf(minDate);
+        Date maxSql = Date.valueOf(maxDate);
+
+        return targetJdbc.execute((Connection conn) -> {
+            Array pgArray = conn.createArrayOf("uuid", idArray);
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    SELECT terminal_assignment_id, journal_date, status
+                      FROM journal.expected_terminal_days
+                     WHERE terminal_assignment_id = ANY(?)
+                       AND journal_date >= ?
+                       AND journal_date <= ?
+                     ORDER BY terminal_assignment_id ASC, journal_date ASC
+                       FOR UPDATE
+                    """)) {
+                ps.setArray(1, pgArray);
+                ps.setDate(2, minSql);
+                ps.setDate(3, maxSql);
+                Map<DayKey, String> statuses = new HashMap<>();
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        DayKey key = new DayKey(
+                                rs.getObject("terminal_assignment_id", UUID.class),
+                                rs.getObject("journal_date", LocalDate.class));
+                        if (touchedDays.contains(key)) {
+                            statuses.put(key, rs.getString("status"));
+                        }
+                    }
+                }
+                return statuses;
+            } finally {
+                pgArray.free();
+            }
+        });
+    }
+
+    private static TerminalAssignmentView matchAssignmentAt(
+            List<TerminalAssignmentView> candidates, Instant eventTime) {
+        for (TerminalAssignmentView view : candidates) {
+            boolean onOrAfterStart = !eventTime.isBefore(view.validFrom());
+            boolean beforeEnd = view.validTo() == null || eventTime.isBefore(view.validTo());
+            if (onOrAfterStart && beforeEnd) {
+                return view;
+            }
+        }
+        return null;
+    }
+
     private String lookupExpectedDayStatus(UUID assignmentId, LocalDate date) {
         List<String> rows = jdbcTemplate.queryForList("""
                 SELECT status FROM journal.expected_terminal_days
@@ -589,8 +710,8 @@ public class JournalService implements JournalPublicApi {
         return rows.isEmpty() ? null : rows.getFirst();
     }
 
-    private ManifestHeader fetchLatestManifest(UUID assignmentId, LocalDate date) {
-        List<ManifestHeader> list = jdbcTemplate.query("""
+    private ManifestHeader fetchLatestManifest(JdbcTemplate targetJdbc, UUID assignmentId, LocalDate date) {
+        List<ManifestHeader> list = targetJdbc.query("""
                 SELECT manifest_version, sha256_digest
                   FROM journal.archive_manifests
                  WHERE terminal_assignment_id = ? AND journal_date = ?
@@ -789,6 +910,12 @@ public class JournalService implements JournalPublicApi {
     }
 
     private record DayKey(UUID assignmentId, LocalDate journalDate) {
+    }
+
+    private record PendingAuditEvent(String action, String payloadJson) {
+    }
+
+    private record BatchWriteOutcome(BatchIngestResponse response, List<PendingAuditEvent> pendingAudits) {
     }
 
     private record ManifestHeader(int manifestVersion, String sha256Digest) {
