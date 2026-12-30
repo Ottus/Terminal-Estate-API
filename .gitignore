@@ -1,0 +1,11 @@
+﻿target/
+.env
+*.pem
+*.key
+*.dump
+*.log
+*.sarif
+.idea/
+*.iml
+.vscode/
+.DS_Store

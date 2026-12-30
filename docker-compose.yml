@@ -1,0 +1,87 @@
+﻿services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pos_estate}
+      POSTGRES_USER: ${POSTGRES_USER:-flyway_migrator}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_pos_migrator_change_me}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pos_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-flyway_migrator} -d ${POSTGRES_DB:-pos_estate}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - pos_net
+
+  flyway:
+    image: flyway/flyway:12-alpine
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./src/main/resources/db/migration:/flyway/sql:ro
+    command:
+      - "-url=jdbc:postgresql://postgres:5432/${POSTGRES_DB:-pos_estate}"
+      - "-user=${POSTGRES_USER:-flyway_migrator}"
+      - "-password=${POSTGRES_PASSWORD:-local_pos_migrator_change_me}"
+      - "-placeholders.app_runtime_password=${APP_RUNTIME_PASSWORD:-local_pos_runtime_change_me}"
+      - "-validateOnMigrate=true"
+      - "-cleanDisabled=true"
+      - "migrate"
+    networks:
+      - pos_net
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: terminal-estate-api:local
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      flyway:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-pos_estate}
+      DB_RUNTIME_USER: app_runtime_role
+      DB_RUNTIME_PASSWORD: ${APP_RUNTIME_PASSWORD:-local_pos_runtime_change_me}
+      JWT_KEY_ID: ${JWT_KEY_ID:-pos-estate-k1}
+      JWT_PRIVATE_KEY_PEM: ${JWT_PRIVATE_KEY_PEM:-}
+      JWT_PUBLIC_KEY_PEM: ${JWT_PUBLIC_KEY_PEM:-}
+      TX_HMAC_SECRET: ${TX_HMAC_SECRET:-}
+      TELEMETRY_INGEST_KEY: ${TELEMETRY_INGEST_KEY:-}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/actuator/health | grep -q '\"UP\"' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 5
+    networks:
+      - pos_net
+
+volumes:
+  pos_postgres_data:
+
+networks:
+  pos_net:
+    driver: bridge
